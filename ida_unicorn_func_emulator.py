@@ -1,13 +1,13 @@
 # ida_unicorn_func_emulator.py
-# Эмуляция текущей функции в IDA через Unicorn:
-# - лог инструкций, памяти
-# - снапшоты регистров до/после + diff с именами
-# - ограничение исполнения рамками функции
-# - заглушки для импортов (WinAPI и прочих)
+# Emulate the current IDA function with Unicorn:
+# - instruction and memory logging
+# - before/after register snapshots with named diffs
+# - execution restricted to the function boundaries
+# - import stubs (WinAPI and others)
 #
-# Запуск:
-#   Как обычно альт ф7
-#   или в консоли IDA:
+# Run:
+#   In IDA, press Alt+F7 and select this script,
+#   or use the IDA console:
 #       >>> import ida_unicorn_func_emulator as U
 #       >>> U.emulate_selected_function()
 
@@ -33,7 +33,7 @@ from unicorn.x86_const import (
 )
 
 # ----------------------------
-# Конфиг
+# Configuration
 # ----------------------------
 STACK_BASE = 0x70000000
 STACK_SIZE = 0x00100000  # 1MB
@@ -44,10 +44,10 @@ TRACE_EXECUTION = True
 LOG_SIDEEFFECTS = True
 MAX_STEPS = 200000
 
-# None -> функция под курсором
+# None -> function under the cursor
 FUNCTION_NAME = None
 
-# базовые значения регистров
+# Initial register values
 INIT_REGS_32 = {
     UC_X86_REG_EAX: 0x0,
     UC_X86_REG_EBX: 0x0,
@@ -64,7 +64,7 @@ INIT_REGS_64 = {
 
 
 
-# scratch-буфер
+# Scratch buffer
 SCRATCH_BUF_ADDR = 0x60000000
 SCRATCH_BUF_SIZE = 0x00001000
 SCRATCH_INIT = b"\x41" * 64
@@ -78,16 +78,16 @@ ENABLE_SNAPSHOTS = True
 
 string = b"Yaroslav"
 out_buf = SCRATCH_BUF_ADDR
-in_buf = SCRATCH_BUF_ADDR + 0x100 # например, входные данные чуть дальше 
+in_buf = SCRATCH_BUF_ADDR + 0x100  # Example input data, placed after the output buffer
 length = len(string)
 
 FUNC_ARGS_DEFAULT = [out_buf, in_buf, length]
 
-# дефолтные аргументы, может потом переделаю чтобы можно было как-то удобно их менять, пока не изучал как
+# Default arguments. Edit this list as needed for the target function.
 #FUNC_ARGS_DEFAULT = [0x1111, 0x2222, 0x3333]
 
 # ----------------------------
-# Глобалы
+# Global state
 # ----------------------------
 FUNC_START = None
 FUNC_END = None
@@ -97,7 +97,7 @@ SIDEEFFECT_WRITES = []
 GLOBAL_WRITES = []
 MAPPED_PAGES = set()
 
-# кастомные стабы по желанию 
+# Optional custom import stubs
 IMPORT_STUBS = {}
 
 REG_NAMES = {
@@ -122,7 +122,7 @@ REG_NAMES = {
 }
 
 # ----------------------------
-# Утилиты
+# Utilities
 # ----------------------------
 def is_64bit():
     inf = idaapi.get_inf_structure()
@@ -146,14 +146,14 @@ def get_func_ea():
     ea = idc.get_screen_ea()
     func = idaapi.get_func(ea)
     if not func:
-        raise RuntimeError("Поставь курсор внутрь функции или задай FUNCTION_NAME.")
+        raise RuntimeError("Place the cursor inside a function or set FUNCTION_NAME.")
     return func.start_ea
 
 
 def get_func_bounds(ea):
     func = idaapi.get_func(ea)
     if not func:
-        raise RuntimeError("Не удалось получить границы функции.")
+        raise RuntimeError("Could not determine the function boundaries.")
     return func.start_ea, func.end_ea
 
 
@@ -247,7 +247,7 @@ def is_inside_ida_segments(address):
 
 
 # ----------------------------
-# Маппинг памяти
+# Memory mapping
 # ----------------------------
 def map_page(mu, page_base, prot):
     if page_base in MAPPED_PAGES:
@@ -314,7 +314,7 @@ def alloc_scratch(mu, addr=SCRATCH_BUF_ADDR, size=SCRATCH_BUF_SIZE, init=SCRATCH
 
 
 # ----------------------------
-# Регистры / стек / CC
+# Registers / stack / calling convention
 # ----------------------------
 def init_registers(mu, is64):
     regs = INIT_REGS_64 if is64 else INIT_REGS_32
@@ -352,7 +352,7 @@ def setup_stack(mu, is64, func_args):
         for arg in reversed(func_args):
             sp -= 4
             mu.mem_write(sp, int(arg).to_bytes(4, "little"))
-        # добавляем фиктивный адрес возврата
+        # Add a dummy return address
         sp -= 4
         mu.mem_write(sp, (FUNC_END).to_bytes(4, "little"))
         mu.reg_write(UC_X86_REG_ESP, sp)
@@ -385,7 +385,7 @@ def get_unicorn():
 
 
 # ----------------------------
-# Снапшоты
+# Snapshots
 # ----------------------------
 def snapshot_state(mu, label="snapshot"):
     if not ENABLE_SNAPSHOTS:
@@ -441,12 +441,12 @@ def diff_snapshots(s1, s2):
 
 
 # ----------------------------
-# Универсальные стабы импортов
+# Generic import stubs
 # ----------------------------
 def extract_api_basename(name):
     """
-    Из имени импорта делаем базовое имя.
-    Примеры:
+    Extract the base name from an import name.
+    Examples:
       "__imp__SetErrorMode@4" -> "SetErrorMode"
       "kernel32_SetErrorMode" -> "SetErrorMode"
     """
@@ -465,8 +465,8 @@ def extract_api_basename(name):
 
 def default_import_stub(mu, api_name):
     """
-    Заглушка для импортов.
-    Ничего не трогаем, кроме EAX/RAX. Значение выбираем по имени.
+    Stub for imported functions.
+    Change nothing except EAX/RAX, whose value is selected by function name.
     """
     ip_reg = get_ip_reg_id()
     sp_reg = get_sp_reg_id()
@@ -518,10 +518,10 @@ def register_import_stub(api_name, handler):
 
 def handle_import_call(mu, address, size):
     """
-    Обработка call на импорт:
-    - определяем имя API
-    - вызываем кастомный стаб (если есть) или default_import_stub
-    - НЕ прыгаем в реальный адрес, просто двигаем IP за call
+    Handle a call to an import:
+    - determine the API name
+    - invoke a custom stub (if registered) or default_import_stub
+    - do NOT jump to the actual address; simply advance IP past the call
     """
     mnem = idaapi.print_insn_mnem(address)
     if not mnem or mnem.lower() != "call":
@@ -634,7 +634,7 @@ def hook_mem_access(mu, access, address, size, value, user_data):
 
 
 # ----------------------------
-# Основная логика
+# Main logic
 # ----------------------------
 def make_unicorn_with_binary():
     mu = get_unicorn()
@@ -782,7 +782,7 @@ def run_function_once(ea, func_args=None):
     dump_return_value(mu)
     dump_modified_memory(mu)
 
-    # Автосохранение всех изменённых регионов
+    # Automatically save all modified regions
     for addr, size, val in GLOBAL_WRITES:
         base = addr & ~0xF
         try:
